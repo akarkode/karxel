@@ -14,5 +14,8 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tikv-jemallocator.workspace = true
+
 [lints]
 workspace = true

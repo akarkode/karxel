@@ -34,6 +34,7 @@ Versions checked on crates.io on 2026-12-22. OSV lists no open advisory for any 
 | zip | 9.10.0 | io | checks an xlsx before calamine opens it |
 | rust_xlsxwriter | 0.107.0, `streaming` | io | writes rows straight to the output, no temp file |
 | tempfile | 3.27.0 | core, io | spill file, and save to temp file then rename |
+| tikv-jemallocator | 0.8.0 | ui on Linux, core tests | returns freed chunks to the OS at once; sorting 10M x 40 numbers after a one-thread load peaked at 2,236 MiB, against 3,308 MiB with glibc (MEASURED) |
 | eframe | 0.38.1, `glow`, no defaults | ui | window, input, clipboard, painter |
 | rfd | 0.18.0 | ui | native file dialogs |
 | proptest, criterion | 1.12.0, 0.8.2 | dev | model tests, benchmarks |

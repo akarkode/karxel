@@ -14,6 +14,22 @@ pub enum CellError {
     Cycle,
 }
 
+impl CellError {
+    const ALL: [Self; 7] = [
+        Self::Div0,
+        Self::Value,
+        Self::Ref,
+        Self::Name,
+        Self::Num,
+        Self::NotAvailable,
+        Self::Cycle,
+    ];
+
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        Self::ALL.get(usize::try_from(code).ok()?).copied()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CellValue<'a> {
     Empty,
@@ -39,4 +55,18 @@ pub enum CellKind {
     Bool,
     Text,
     Error,
+}
+
+impl CellKind {
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        [
+            Self::Empty,
+            Self::Number,
+            Self::Bool,
+            Self::Text,
+            Self::Error,
+        ]
+        .get(usize::from(code))
+        .copied()
+    }
 }

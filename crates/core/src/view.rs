@@ -4,6 +4,7 @@ use crate::{
     CHUNK_ROWS, CellRef, CellValue, Chunk, ChunkState, ChunkStats, CoreError, MAX_COLS, MAX_ROWS,
     NumberFormat, SheetRead, TextId,
 };
+use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -51,6 +52,32 @@ impl SheetView {
         Ok(read(chunk.as_deref().map_or(CellValue::Empty, |chunk| {
             chunk.cell(row).value(&self.texts)
         })))
+    }
+
+    pub fn filter_rows(
+        &self,
+        rows: Range<u32>,
+        col: u16,
+        keep: impl Fn(CellValue<'_>) -> bool + Sync,
+    ) -> Result<Vec<u32>, CoreError> {
+        check_col(col)?;
+        let rows = rows.start..rows.end.min(self.row_count);
+        let kept = chunk_spans(rows)
+            .into_par_iter()
+            .map(|(index, span)| {
+                let first_row = index * CHUNK_ROWS as u32;
+                let chunk = self.load(ChunkPos { col, index })?;
+                let kept = span.filter(|&row| {
+                    keep(
+                        chunk
+                            .as_deref()
+                            .map_or(CellValue::Empty, |chunk| chunk.cell(row).value(&self.texts)),
+                    )
+                });
+                Ok(kept.map(|row| first_row + row as u32).collect())
+            })
+            .collect::<Result<Vec<Vec<u32>>, CoreError>>()?;
+        Ok(kept.concat())
     }
 
     pub(crate) fn stored(&self, pos: ChunkPos) -> Option<&StoredChunk> {

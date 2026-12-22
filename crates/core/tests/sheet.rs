@@ -1,7 +1,7 @@
 use karxel_core::{
     A1Range, A1Ref, CHUNK_ROWS, CellError, CellRange, CellRef, CellValue, Chunk, ChunkState,
     CoreError, MAX_COLS, MAX_ROWS, MemoryBudget, NumberFormat, RowBatch, Sheet, SheetRead,
-    SheetView, Storage, TextId,
+    SheetView, SortKey, Storage, TextId,
 };
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -227,6 +227,104 @@ fn stats_follow_edits() {
     let after = sheet.view().stats(0, 0);
     assert_eq!((after.min, after.max), (-1.0, 65_534.0));
     assert_eq!(after.sum, before.sum - 65_536.0);
+}
+
+#[test]
+fn sort_orders_types_like_a_spreadsheet_and_is_stable() {
+    let mut sheet = sheet();
+    let values = [
+        CellValue::Text("banana split"),
+        CellValue::Number(2.0),
+        CellValue::Empty,
+        CellValue::Error(CellError::Ref),
+        CellValue::Bool(true),
+        CellValue::Number(-3.0),
+        CellValue::Text("Banana Boat"),
+        CellValue::Number(2.0),
+        CellValue::Bool(false),
+        CellValue::Text("Éclair"),
+        CellValue::Text("éclair"),
+    ];
+    for (row, value) in (0..).zip(values) {
+        sheet.set(at(row, 0), value).unwrap();
+        sheet
+            .set(at(row, 1), CellValue::Number(f64::from(row)))
+            .unwrap();
+    }
+    let original = column(sheet.view(), 1);
+    let rows_after = |sheet: &Sheet| {
+        (0..11)
+            .map(|row| {
+                sheet
+                    .view()
+                    .with_value(at(row, 1), |value| match value {
+                        CellValue::Number(number) => number as u32,
+                        _ => u32::MAX,
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let key = |descending| SortKey { col: 0, descending };
+    let change = sheet.sort(cells("A1:B11"), key(false)).unwrap();
+    assert_eq!(rows_after(&sheet), [5, 1, 7, 6, 0, 9, 10, 8, 4, 3, 2]);
+    let redo = change.revert(&mut sheet).unwrap();
+    assert_eq!(column(sheet.view(), 1), original);
+    redo.revert(&mut sheet).unwrap();
+    assert_eq!(rows_after(&sheet), [5, 1, 7, 6, 0, 9, 10, 8, 4, 3, 2]);
+    change.revert(&mut sheet).unwrap();
+    sheet.sort(cells("A1:B11"), key(true)).unwrap();
+    assert_eq!(rows_after(&sheet), [3, 4, 8, 9, 10, 0, 6, 1, 7, 5, 2]);
+}
+
+#[test]
+fn sort_leaves_cells_outside_the_range_alone() {
+    let mut sheet = sheet();
+    for first_row in [0, CHUNK_ROWS as u32] {
+        sheet
+            .write(numbers(first_row, 3, |row, _| -f64::from(row)))
+            .unwrap();
+    }
+    let range = CellRange {
+        start: at(10, 0),
+        end: at(100_000, 1),
+    };
+    let key = SortKey {
+        col: 0,
+        descending: false,
+    };
+    sheet.sort(range, key).unwrap();
+    for (row, col, expected) in [
+        (9, 0, -9.0),
+        (10, 0, -100_000.0),
+        (100_000, 1, -10.0),
+        (100_001, 1, -100_001.0),
+        (10, 2, -10.0),
+    ] {
+        assert_eq!(
+            show(sheet.view(), row, col),
+            format!("{:?}", CellValue::Number(expected))
+        );
+    }
+}
+
+#[test]
+fn filter_returns_matching_rows_in_order() {
+    let mut sheet = sheet();
+    sheet.set(at(2, 0), CellValue::Text("x")).unwrap();
+    sheet.set(at(150_000, 0), CellValue::Text("x")).unwrap();
+    sheet.set(at(150_001, 1), CellValue::Bool(true)).unwrap();
+    let is_x = |value: CellValue<'_>| value == CellValue::Text("x");
+    let view = sheet.view();
+    assert_eq!(
+        view.filter_rows(0..MAX_ROWS, 0, is_x).unwrap(),
+        [2, 150_000]
+    );
+    assert_eq!(view.filter_rows(3..150_000, 0, is_x).unwrap(), [0; 0]);
+    let blanks = view
+        .filter_rows(0..MAX_ROWS, 0, |value| value == CellValue::Empty)
+        .unwrap();
+    assert_eq!(blanks.len(), 150_000);
 }
 
 #[test]

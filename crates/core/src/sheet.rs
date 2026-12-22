@@ -435,6 +435,7 @@ pub(crate) enum Previous {
     Cell(CellRef, StoredCell),
     Cells(Vec<(CellRef, StoredCell)>),
     Chunks(Vec<Replacement>),
+    Order(Vec<u32>),
 }
 
 impl Change {
@@ -454,6 +455,7 @@ impl Change {
                             .sum::<usize>()
                 }
                 Previous::Chunks(chunks) => chunks.capacity() * size_of::<Replacement>(),
+                Previous::Order(order) => order.capacity() * size_of::<u32>(),
             }
     }
 
@@ -462,6 +464,7 @@ impl Change {
             Previous::Cell(at, cell) => Previous::Cell(*at, sheet.write_cell(*at, cell.raw())?),
             Previous::Cells(cells) => Previous::Cells(sheet.write_cells(cells)?),
             Previous::Chunks(chunks) => Previous::Chunks(sheet.view.swap(chunks.clone())),
+            Previous::Order(order) => Previous::Order(sheet.reorder(self.range, order)?),
         };
         Ok(Self {
             range: self.range,

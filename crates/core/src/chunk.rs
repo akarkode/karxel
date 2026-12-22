@@ -141,6 +141,10 @@ impl Chunk {
         self.rows() == 0
     }
 
+    pub(crate) fn has_text(&self) -> bool {
+        !matches!(self, Self::Number { .. } | Self::Bool { .. })
+    }
+
     pub(crate) fn stores_text_inline(&self) -> bool {
         matches!(self, Self::InlineText { .. } | Self::Mixed { .. })
     }

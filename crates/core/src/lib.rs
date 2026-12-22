@@ -5,6 +5,7 @@ mod chunk;
 mod error;
 mod exchange;
 mod sheet;
+mod sort;
 mod spill;
 mod storage;
 mod text;
@@ -20,6 +21,7 @@ pub use exchange::{
     ChunkState, ExportSource, FormulaText, ImportSink, Progress, RowBatch, SharedExport, SheetRead,
 };
 pub use sheet::{Change, Sheet};
+pub use sort::SortKey;
 pub use storage::{Reservation, Storage};
 pub use value::{CellError, CellKind, CellValue, NumberFormat, TextId};
 pub use view::SheetView;

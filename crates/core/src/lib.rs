@@ -6,7 +6,7 @@ mod error;
 mod exchange;
 mod value;
 
-pub use address::{CellRange, CellRef};
+pub use address::{A1Range, A1Ref, AddressError, CellRange, CellRef, ColumnName};
 pub use bitmap::Bitmap;
 pub use budget::MemoryBudget;
 pub use chunk::{Chunk, ChunkStats};

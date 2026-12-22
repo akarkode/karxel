@@ -8,6 +8,10 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[workspace.dependencies]
+karxel-core = { path = "crates/core" }
+thiserror = "2.0.21"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

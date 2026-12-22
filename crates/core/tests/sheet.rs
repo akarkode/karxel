@@ -1,7 +1,7 @@
 use karxel_core::{
-    A1Range, A1Ref, CHUNK_ROWS, CellError, CellRange, CellRef, CellValue, Chunk, ChunkState,
-    CoreError, MAX_COLS, MAX_ROWS, MemoryBudget, NumberFormat, RowBatch, Sheet, SheetRead,
-    SheetView, SortKey, Storage, TextId,
+    A1Range, A1Ref, CHUNK_ROWS, CellError, CellRange, CellRef, CellValue, Change, Chunk,
+    ChunkState, CoreError, History, MAX_COLS, MAX_ROWS, MemoryBudget, NumberFormat, RowBatch,
+    Sheet, SheetRead, SheetView, SortKey, Storage, TextId,
 };
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -71,6 +71,12 @@ fn text_ids(ids: impl IntoIterator<Item = u32>) -> Chunk {
             .map(|id| NonZeroU32::new(id).map(TextId))
             .collect(),
     }
+}
+
+fn step(change: &Change, sheet: &mut Sheet) -> Result<(Change, usize), CoreError> {
+    let reverted = change.revert(sheet)?;
+    let bytes = reverted.heap_bytes();
+    Ok((reverted, bytes))
 }
 
 #[test]
@@ -338,6 +344,51 @@ fn number_format_is_kept_per_column() {
             .set_number_format(MAX_COLS, NumberFormat::Date)
             .is_err()
     );
+}
+
+#[test]
+fn history_reverts_every_kind_of_change() {
+    let mut sheet = sheet();
+    let mut history = History::new(MemoryBudget::DEFAULT.history);
+    let mut states = vec![column(sheet.view(), 0)];
+    let mut record = |sheet: &Sheet, change: Change| {
+        let bytes = change.heap_bytes();
+        history.record(change, bytes);
+        states.push(column(sheet.view(), 0));
+    };
+    for (row, value) in (0..).zip([3.0, 1.0, 2.0]) {
+        let change = sheet.set(at(row, 0), CellValue::Number(value)).unwrap();
+        record(&sheet, change);
+    }
+    let change = sheet.set(at(1, 0), CellValue::Text("one")).unwrap();
+    record(&sheet, change);
+    let key = SortKey {
+        col: 0,
+        descending: true,
+    };
+    let change = sheet.sort(cells("A1:A3"), key).unwrap();
+    record(&sheet, change);
+    let change = sheet
+        .write(RowBatch {
+            first_row: 2,
+            columns: vec![Chunk::from_values([CellValue::Bool(true); 2_000]).ok()],
+            texts: Vec::new(),
+        })
+        .unwrap();
+    record(&sheet, change);
+    let change = sheet.clear(cells("A2:A5")).unwrap();
+    record(&sheet, change);
+
+    for state in states.iter().rev().skip(1) {
+        assert!(history.undo(|change| step(change, &mut sheet)).unwrap());
+        assert_eq!(&column(sheet.view(), 0), state);
+    }
+    assert!(!history.undo(|change| step(change, &mut sheet)).unwrap());
+    for state in &states[1..] {
+        assert!(history.redo(|change| step(change, &mut sheet)).unwrap());
+        assert_eq!(&column(sheet.view(), 0), state);
+    }
+    assert!(!history.redo(|change| step(change, &mut sheet)).unwrap());
 }
 
 #[test]

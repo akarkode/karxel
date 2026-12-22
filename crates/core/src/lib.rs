@@ -4,6 +4,7 @@ mod budget;
 mod chunk;
 mod error;
 mod exchange;
+mod history;
 mod sheet;
 mod sort;
 mod spill;
@@ -20,6 +21,7 @@ pub use error::CoreError;
 pub use exchange::{
     ChunkState, ExportSource, FormulaText, ImportSink, Progress, RowBatch, SharedExport, SheetRead,
 };
+pub use history::History;
 pub use sheet::{Change, Sheet};
 pub use sort::SortKey;
 pub use storage::{Reservation, Storage};

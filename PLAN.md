@@ -80,20 +80,26 @@ Calculated size for 10M rows (153 chunks, excluding text bytes):
 | Mixed | 90.2 |
 | 5 number + 5 text | 607.9 |
 
-### Memory
+### Memory budget
 
-Total RSS stays at or below 4 GB. `MemoryBudget::DEFAULT` splits it:
+Peak RSS stays at or below 4 GB (4,096 MiB). TARGET: at most about 2 to 3 GB for typical files. `MemoryBudget::DEFAULT` holds the enforced parts.
 
-| Part | MB | When full |
-|---|---|---|
-| Chunks | 2,048 | spill the least recently used |
-| Text pool | 768 | new batches become `InlineText` |
-| Undo | 256 | drop the oldest entry |
-| Import and export buffers | 256 | block the reader |
-| Formula runs and graph | 128 | return `OverBudget` |
-| UI, code, allocator overhead | 640 | not enforced, checked by RSS tests |
+| Crate | Part | MiB | When full |
+|---|---|---|---|
+| `core` | chunks, including cached formula results | 2,048 | spill the least recently used |
+| `core` | text pool | 768 | new batches become `InlineText` |
+| `core` | undo | 256 | drop the oldest entry |
+| `formula` | runs, templates, graph | 128 | return `OverBudget` |
+| `io` | import and export buffers | 256 | block the reader |
+| `ui` | window, fonts, visible cells | 128 | not enforced, checked by RSS tests |
+| all | code, stacks, allocator overhead | 512 | not enforced, checked by RSS tests |
+| | Total | 4,096 | |
 
-- Cached formula results are chunks and count there.
+### Spill to disk
+
+When chunks pass 2,048 MiB, the least recently used ones go to a temporary file and are read back on access.
+
+- No `mmap`: it needs `unsafe`, which the workspace forbids, and mapped pages count towards RSS while loaded. Plain reads at an offset let the chunk budget decide what stays in memory.
 - The spill file is an unnamed `tempfile` in the user cache directory, or `KARXEL_SPILL_DIR`. The OS removes it when the app exits or crashes. It avoids `/tmp`, which is often held in RAM (tmpfs on the dev machine).
 - Spilled data is not encrypted.
 - An unchanged chunk is written once. Chunk stats stay in memory, so `SUM` over whole spilled chunks reads nothing from disk.
@@ -511,7 +517,7 @@ pub trait Exporter {
 
 ## Milestones
 
-A milestone is done when its checks pass along with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. Performance targets are for release builds.
+A milestone is done when its checks pass along with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. Performance targets are for release builds. Peak RSS is `VmHWM` from `/proc/self/status` on Linux and `PeakWorkingSetSize` on Windows, with each case in its own process.
 
 ### M1 core
 
@@ -526,7 +532,7 @@ Checks:
 - proptest compares `Sheet` with a `BTreeMap` model over random edits, undo and redo.
 - The same test passes with a 16 MB chunk budget, which forces spilling.
 - An edit after a snapshot does not change the snapshot.
-- Required: 10M rows x 40 number columns (3.3 GB raw) loads and reads back correctly with peak RSS at or below 4 GB. If the allocator holds on to freed chunks, change the allocator.
+- Required: 10M rows x 40 number columns (3.3 GB raw) loads, sorts and reads back correctly with peak RSS at or below 4 GB. If the allocator holds on to freed chunks, change the allocator.
 - A failed spill write loses no data.
 - TARGET: 10M rows, 5 number + 5 low-cardinality text columns, under 700 MB RSS.
 - TARGET: `SUM` over 10M numbers under 50 ms cold and 1 ms after one edit.
@@ -561,7 +567,7 @@ Checks:
 - Quoted newlines and CRLF across batch boundaries, BOM, invalid UTF-8, uneven rows.
 - Crafted xlsx files: false sizes, huge string table, out-of-range row, mismatched headers. Each returns an error with memory under the limit.
 - Cancel leaves no partial file. Save never damages the existing file.
-- Required: a CSV larger than 4 GB imports with peak RSS at or below 4 GB.
+- Required: peak RSS at or below 4 GB for importing and exporting a CSV larger than 4 GB, and for importing and exporting 10M rows x 5 columns as xlsx (10 sheets).
 - TARGET: 10M x 5 CSV loads in under 10 s, with peak memory at most 1.3x the final sheet.
 
 xlsx cannot hold more than 1,048,576 rows per sheet, and rust_xlsxwriter enforces it (FACT, crate source). Longer sheets are split, so 10M rows become 10 sheets. Split sheets contain values only, because references past the limit are invalid. The UI says so before saving and suggests CSV.

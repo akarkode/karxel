@@ -4,6 +4,7 @@
 **karxel** is an ultra-lightweight, cross-platform (Linux first, then Windows) spreadsheet application built in **Rust**, engineered to surpass Microsoft Excel's row limit by **10x**.
 - **Data scale target:** Load, render, sort, filter, and evaluate at least **5M–10M+ rows/cells** without crashes, UI freezes, or OOM.
 - **Performance target:** Instant startup, minimal RAM footprint, and steady 60 FPS scrolling on multi-million-row datasets.
+- **Memory budget:** Total RSS must stay **<= 4 GB RAM** (designed to run smoothly on 8 GB RAM laptops) even with **5M–10M+ rows** loaded.
 
 ## Engineering Rules (Strict)
 
@@ -24,6 +25,7 @@
 - **Virtual Scrolling & Lazy Rendering:** Only render rows and columns visible in the current viewport. Never materialize 5M+ rows into UI widget memory.
 - **Streaming I/O:** `.csv` and `.xlsx` readers/writers must stream in chunks (never load entire raw files into a single `String`/`Vec<u8>`). Use memory-mapped files (`mmap`) where appropriate for large reads.
 - **Incremental & Parallel Formula Engine:** Evaluate formulas via a dependency graph that only recomputes dirty/affected cells. Parallelize multi-million-row aggregations (`SUM`, `AVG`, `MIN`, `MAX`, `COUNT`) using `rayon`.
+- **Bounded Memory & Spill-to-Disk:** Enforce strict heap budgets per subsystem (storage, formula cache, I/O buffers). When a dataset exceeds the 4 GB RAM budget, spill cold chunks to temporary disk storage or read via `mmap` paging instead of allocating unbounded RAM.
 
 ### 4. Git Commit Rules
 - **Never include `Co-Authored-By:`** (or any AI attribution trailer) in commit messages.

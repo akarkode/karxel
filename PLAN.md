@@ -1,6 +1,6 @@
 # karxel plan
 
-Goal: a small native spreadsheet for Linux, then Windows, that loads, scrolls, sorts, filters and calculates 10M+ rows. Excel stops at 1,048,576 rows by 16,384 columns [1].
+Goal: a small native spreadsheet for Linux, then Windows, that loads, scrolls, sorts, filters and calculates 10M+ rows within 4 GB of RAM. Excel stops at 1,048,576 rows by 16,384 columns [1].
 
 Labels: FACT has a source number or was read in the crate source. MEASURED was run on the dev machine (8 threads, 30 GB RAM). TARGET is a goal nobody has measured yet.
 
@@ -33,7 +33,7 @@ Versions checked on crates.io on 2026-12-22. OSV lists no open advisory for any 
 | calamine | 0.40.0 | io | streams cells, returns shared formulas unexpanded |
 | zip | 9.10.0 | io | checks an xlsx before calamine opens it |
 | rust_xlsxwriter | 0.107.0, `streaming` | io | writes rows straight to the output, no temp file |
-| tempfile | 3.27.0 | io | save to temp file, then rename |
+| tempfile | 3.27.0 | core, io | spill file, and save to temp file then rename |
 | eframe | 0.38.1, `glow`, no defaults | ui | window, input, clipboard, painter |
 | rfd | 0.18.0 | ui | native file dialogs |
 | proptest, criterion | 1.12.0, 0.8.2 | dev | model tests, benchmarks |
@@ -47,7 +47,7 @@ Rejected:
 - egui_table, egui_extras, `ScrollArea::show_rows`: row offsets are `f32` (FACT, crate source). At row 10M and 20 px per row, the smallest scroll step is 16 px. We draw our own grid.
 - wgpu renderer: a minimal window builds to 14.2 MB against 9.1 MB with glow (MEASURED, thin LTO, stripped).
 - slint: GPL, royalty-free or commercial licence. iced, gpui: no benefit once the grid is hand-drawn.
-- memmap2: needs `unsafe`, and a file truncated by another process kills the app with SIGBUS. Workers read separate offsets through their own `File` handles.
+- memmap2: needs `unsafe`, and a file truncated by another process kills the app with SIGBUS. CSV workers and the spill file use plain reads at an offset.
 
 ## Architecture
 
@@ -62,12 +62,13 @@ Packages are `karxel-core`, `karxel-formula`, `karxel-io` and `karxel` (the bina
 
 ### Storage
 
-- A column is a list of `Option<Arc<Chunk>>`, 65,536 rows per chunk. Empty chunks cost one pointer.
+- A column is a list of chunk slots, 65,536 rows per chunk. A slot is empty, in memory (`Arc<Chunk>`) or spilled to disk.
 - Vectors in a chunk grow only to the last used row, so small sheets stay small.
-- A chunk is `Number`, `Text`, `Bool` or `Mixed`. Writing a different type converts that chunk only.
-- Cloning a sheet clones `Arc`s. Save, sort and calculation run on such a snapshot without locks. An edit during a save copies one chunk.
+- A chunk is `Number`, `Text`, `InlineText`, `Bool` or `Mixed`. Writing a different type converts that chunk only.
+- Snapshots share slots, so spilling a chunk frees it for all of them. Save, sort and calculation run on such a snapshot without locks. An edit during a save copies one chunk.
 - Each chunk caches sum, min, max and count. After one edit, `SUM` over 10M rows rescans one chunk.
 - Text pool: append-only segments, `u32` ids, hashbrown's seeded hasher. Unused strings are dropped on reload.
+- `Text` chunks hold pool ids. `InlineText` and `Mixed` chunks hold their own bytes, so their text can spill too. A batch becomes `InlineText` when over half its strings are distinct or the pool is full.
 
 Calculated size for 10M rows (153 chunks, excluding text bytes):
 
@@ -79,6 +80,27 @@ Calculated size for 10M rows (153 chunks, excluding text bytes):
 | Mixed | 90.2 |
 | 5 number + 5 text | 607.9 |
 
+### Memory
+
+Total RSS stays at or below 4 GB. `MemoryBudget::DEFAULT` splits it:
+
+| Part | MB | When full |
+|---|---|---|
+| Chunks | 2,048 | spill the least recently used |
+| Text pool | 768 | new batches become `InlineText` |
+| Undo | 256 | drop the oldest entry |
+| Import and export buffers | 256 | block the reader |
+| Formula runs and graph | 128 | return `OverBudget` |
+| UI, code, allocator overhead | 640 | not enforced, checked by RSS tests |
+
+- Cached formula results are chunks and count there.
+- The spill file is an unnamed `tempfile` in the user cache directory, or `KARXEL_SPILL_DIR`. The OS removes it when the app exits or crashes. It avoids `/tmp`, which is often held in RAM (tmpfs on the dev machine).
+- Spilled data is not encrypted.
+- An unchanged chunk is written once. Chunk stats stay in memory, so `SUM` over whole spilled chunks reads nothing from disk.
+- Workers call `load_chunk`, which waits for the disk. The UI calls `poll_chunk`, which returns `Loading` and queues the read, and paints a placeholder.
+- A full disk returns `CoreError::Spill` and keeps the chunk in memory.
+- Sort moves one column at a time. A column larger than the chunk budget returns `OverBudget`.
+
 ### Formulas
 
 - A formula filled down 10M rows is one `FormulaRun` plus one template with relative references. Nothing is stored per cell except the result.
@@ -89,13 +111,13 @@ Calculated size for 10M rows (153 chunks, excluding text bytes):
 
 ### Undo
 
-Small edits store cells. Large edits keep the old chunk `Arc`s. Sort stores the row permutation (40 MB at 10M rows). History has a 256 MB budget and drops the oldest entry first.
+Small edits store cells. Large edits keep the old chunk slots, which can spill. Sort stores the row permutation (40 MB at 10M rows). The oldest entries go first when the budget is full.
 
 ### Untrusted files
 
 - CSV text starting with `=` stays text and is never evaluated.
 - CSV values become numbers only if that loses nothing. Leading zeros and more than 15 significant digits stay text; Excel truncates past 15 [4].
-- calamine loads the whole shared string table into memory and opens the zip with header checks off (FACT, crate source). Before calling it, `io` opens the file with `enforce_header_consistency(true)` and applies `ImportLimits`. This check is off by default in zip and relates to CVE-2026-115905, fixed in 9.0.5 [5].
+- calamine loads the whole shared string table into memory and opens the zip with header checks off (FACT, crate source). Before calling it, `io` opens the file with `enforce_header_consistency(true)` and applies `ImportLimits`. It also calls `reserve_memory` for the string table, which shrinks the chunk budget until the import ends. ASSUMPTION: the table needs 3x its XML size and is limited to 384 MB of XML; M3 measures this. The header check is off by default in zip and relates to CVE-2026-115905, fixed in 9.0.5 [5].
 - Only the xlsx reader is called. The `.xls`, `.xlsb` and `.ods` parsers had denial-of-service advisories, fixed in calamine 0.39.0 [6].
 - Every row and column is checked against `MAX_ROWS` and `MAX_COLS`.
 
@@ -189,6 +211,10 @@ pub enum Chunk {
     Text {
         ids: Vec<Option<TextId>>,
     },
+    InlineText {
+        ends: Vec<u32>,
+        bytes: String,
+    },
     Bool {
         values: Bitmap,
         present: Bitmap,
@@ -196,7 +222,34 @@ pub enum Chunk {
     Mixed {
         kinds: Vec<CellKind>,
         payloads: Vec<u64>,
+        bytes: String,
     },
+}
+
+#[derive(Clone, Debug)]
+pub enum ChunkState {
+    Empty,
+    Ready(Arc<Chunk>),
+    Loading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub chunks: usize,
+    pub text_pool: usize,
+    pub history: usize,
+    pub formulas: usize,
+    pub io: usize,
+}
+
+impl MemoryBudget {
+    pub const DEFAULT: Self = Self {
+        chunks: 2048 << 20,
+        text_pool: 768 << 20,
+        history: 256 << 20,
+        formulas: 128 << 20,
+        io: 256 << 20,
+    };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -217,6 +270,10 @@ pub enum CoreError {
     UnknownSheet(SheetId),
     #[error("text pool is full")]
     TextPoolFull,
+    #[error("{needed} bytes do not fit in the memory budget")]
+    OverBudget { needed: usize },
+    #[error("spill file: {0}")]
+    Spill(#[from] std::io::Error),
     #[error("sort range contains formulas")]
     SortOverFormulas,
 }
@@ -224,8 +281,9 @@ pub enum CoreError {
 pub trait SheetRead: Send + Sync {
     fn row_count(&self) -> u32;
     fn col_count(&self) -> u16;
-    fn value(&self, at: CellRef) -> CellValue<'_>;
-    fn chunk(&self, col: u16, index: u32) -> Option<&Chunk>;
+    fn poll_chunk(&self, col: u16, index: u32) -> Result<ChunkState, CoreError>;
+    fn load_chunk(&self, col: u16, index: u32) -> Result<Option<Arc<Chunk>>, CoreError>;
+    fn value_in<'a>(&'a self, chunk: &'a Chunk, row_in_chunk: usize) -> CellValue<'a>;
     fn stats(&self, col: u16, index: u32) -> ChunkStats;
     fn text(&self, id: TextId) -> &str;
     fn number_format(&self, col: u16) -> NumberFormat;
@@ -245,6 +303,7 @@ pub enum FormulaText<'a> {
 }
 
 pub trait ImportSink: Send {
+    fn reserve_memory(&mut self, bytes: usize) -> Result<(), CoreError>;
     fn add_sheet(&mut self, name: &str) -> Result<SheetId, CoreError>;
     fn append(&mut self, sheet: SheetId, batch: RowBatch) -> Result<(), CoreError>;
     fn formula(
@@ -375,7 +434,7 @@ pub enum CalcStatus {
 
 pub trait Engine {
     fn sheet(&self, sheet: SheetId) -> Result<&dyn SheetRead, FormulaError>;
-    fn input_text(&self, sheet: SheetId, at: CellRef) -> Result<String, FormulaError>;
+    fn input_text(&self, sheet: SheetId, at: CellRef) -> Result<Option<String>, FormulaError>;
     fn apply(&mut self, edit: Edit) -> Result<CellRange, FormulaError>;
     fn undo(&mut self) -> Result<Option<CellRange>, FormulaError>;
     fn redo(&mut self) -> Result<Option<CellRange>, FormulaError>;
@@ -460,11 +519,15 @@ A milestone is done when its checks pass along with `cargo fmt --check`, `cargo 
 2. `Bitmap`, `Chunk`, type conversion, `ChunkStats`.
 3. Text pool with shared segments.
 4. `Sheet` with edits, bulk append and snapshots.
-5. Sort by permutation, filter to a row list, undo history.
+5. Chunk budget, eviction and spill file.
+6. Sort by permutation, filter to a row list, undo history.
 
 Checks:
 - proptest compares `Sheet` with a `BTreeMap` model over random edits, undo and redo.
+- The same test passes with a 16 MB chunk budget, which forces spilling.
 - An edit after a snapshot does not change the snapshot.
+- Required: 10M rows x 40 number columns (3.3 GB raw) loads and reads back correctly with peak RSS at or below 4 GB. If the allocator holds on to freed chunks, change the allocator.
+- A failed spill write loses no data.
 - TARGET: 10M rows, 5 number + 5 low-cardinality text columns, under 700 MB RSS.
 - TARGET: `SUM` over 10M numbers under 50 ms cold and 1 ms after one edit.
 - TARGET: sort 10M numbers under 2 s.
@@ -498,6 +561,7 @@ Checks:
 - Quoted newlines and CRLF across batch boundaries, BOM, invalid UTF-8, uneven rows.
 - Crafted xlsx files: false sizes, huge string table, out-of-range row, mismatched headers. Each returns an error with memory under the limit.
 - Cancel leaves no partial file. Save never damages the existing file.
+- Required: a CSV larger than 4 GB imports with peak RSS at or below 4 GB.
 - TARGET: 10M x 5 CSV loads in under 10 s, with peak memory at most 1.3x the final sheet.
 
 xlsx cannot hold more than 1,048,576 rows per sheet, and rust_xlsxwriter enforces it (FACT, crate source). Longer sheets are split, so 10M rows become 10 sheets. Split sheets contain values only, because references past the limit are invalid. The UI says so before saving and suggests CSV.
@@ -513,7 +577,7 @@ xlsx cannot hold more than 1,048,576 rows per sheet, and rust_xlsxwriter enforce
 Checks:
 - Unit tests for row and pixel mapping at rows 0, 1M, 10M and `MAX_ROWS - 1`.
 - Every shortcut has a test against a fake `Engine`.
-- No UI-thread work grows with row count.
+- No UI-thread work grows with row count or waits for the disk.
 - TARGET: under 8 ms CPU per frame at 10M rows, window in under 300 ms, under 100 MB RSS when empty.
 
 ### M5 release
@@ -523,7 +587,7 @@ Checks:
 3. Release build for both systems, uploaded with `gh release create` on a tag.
 4. README with limits and measured numbers.
 
-Checks: every TARGET above is measured and either met or changed with a reason.
+Checks: every TARGET above is measured and either met or changed with a reason. The 4 GB limit is not negotiable and is tested in CI by capping the process with a cgroup on Linux.
 
 ## Working in parallel
 
